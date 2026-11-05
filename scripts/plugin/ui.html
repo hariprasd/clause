@@ -22,7 +22,7 @@
   #statusBtn .mk .orb { display:none; position:absolute; inset:0; border-radius:50%; border:1.5px solid transparent; border-top-color:#fff; border-right-color:rgba(255,255,255,.35); animation:orb 1.1s linear infinite }
   #statusBtn.run .mk .orb { display:block } #statusBtn.run .mk .slogo { animation:brt 1.8s ease-in-out infinite } #statusBtn.ok .mk .slogo { animation:brt 3.2s ease-in-out infinite } #statusBtn.run .mk .zz, #statusBtn.off .mk .zz { display:none }
   #statusBtn.off .mk::after { content:""; position:absolute; right:0; top:0; width:6px; height:6px; border-radius:50%; background:var(--warn) }
-  body.collapsed #statusBtn.done { background:#2f6fe4 !important } body.collapsed #statusBtn.nudge { background:#27272a !important }
+  body.collapsed #statusBtn.done { background:#2f6fe4 !important } body.collapsed #statusBtn.nudge, body.collapsed #statusBtn.ask { background:#27272a !important }
   @keyframes orb { to { transform:rotate(360deg) } } @keyframes brt { 0%,100% { opacity:1; transform:scale(1) } 50% { opacity:.65; transform:scale(.93) } }
   .sdot { width:7px; height:7px; border-radius:50%; background:var(--fg3); display:inline-block } #statusBtn.off .sdot { background:var(--warn) }
   #statusBtn.off .wave i { background:var(--warn) } #statusBtn.ok .wave i { background:var(--fg3) }
@@ -96,6 +96,8 @@
   #statusBtn.done { background:#2f6fe4 !important; border-radius:8px; animation:dn .35s ease-out } #statusBtn.done .ckx { width:16px; height:16px; fill:none; stroke:#fff; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; stroke-dasharray:1; stroke-dashoffset:1; animation:ck .45s .1s ease-out forwards }
   @keyframes ck { to { stroke-dashoffset:0 } } @keyframes dn { from { transform:scale(.8); opacity:.6 } to { transform:scale(1); opacity:1 } }
   #statusBtn.nudge { color:var(--acc); cursor:pointer } #statusBtn.nudge svg { width:14px; height:14px; animation:nd 1.1s ease-in-out infinite } @keyframes nd { 0%,100% { transform:translateX(0) } 50% { transform:translateX(3px) } }
+  /* needs input: the same raised hand that heads the ask card, waving in the collapsed chip */
+  #statusBtn.ask { color:#f5c451; cursor:pointer } #statusBtn.ask svg { width:15px; height:15px; fill:none; stroke:#f5c451; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transform-origin:70% 90%; animation:wave 1.6s ease-in-out infinite }
   .empty .elogo { display:block; width:32px; height:32px; margin:0 auto 10px; animation:lf 2.4s ease-in-out infinite } @keyframes lf { 0%,100% { transform:translateY(0) } 50% { transform:translateY(-4px) } }
   .empty { color:var(--fg3); text-align:center; margin:auto; padding:24px }
   #q { flex:none; margin:0 8px 0 12px; border:1px solid var(--line); border-radius:8px; background:var(--bg2); max-height:45%; display:none; flex-direction:column } #q.on { display:flex }
@@ -365,7 +367,7 @@ $("capCancel").onclick = () => { capHide(); api("/capture/cancel", {}).catch(() 
 document.addEventListener("keydown", e => { if (e.key === "Escape" && capWait) { capHide(); api("/capture/cancel", {}).catch(() => {}); } });
 setInterval(renderCap, 10000);
 // ---- collapse: window shrinks to just the two corner icons
-let collapsed = false;
+let collapsed = false; let askDismissed = null, askCurT = null, askOpen = false;
 const ICON_DOWN = '<svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg>', ICON_UP = '<svg viewBox="0 0 16 16"><path d="M4 10l4-4 4 4"/></svg>';
 function setCollapsed(on) { collapsed = on; try { $("doneOv").classList.remove("on"); } catch (e) {} renderNudge(); document.body.classList.toggle("collapsed", on); $("collapseIc").innerHTML = on ? '<svg viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9"/></svg>' : '<svg viewBox="0 0 16 16"><path d="M13.5 6.5h-4v-4M9.5 6.5L14 2M2.5 9.5h4v4M6.5 9.5L2 14"/></svg>'; try { setTip("collapse", (on ? "Expand (" : "Collapse (") + prettyKey(getKey()) + ")"); } catch (e) { setTip("collapse", on ? "Expand" : "Collapse"); } renderMini(); post({ type: "resize", w: on ? 72 : 320, h: on ? 32 : 520, anchor: "br", anim: true }); post({ type: "collapsedState", on: !!on }); try { localStorage.setItem("collapsed", on ? "1" : ""); } catch (e) {} if (!on) { const f = () => { try { window.focus(); $("box").focus(); } catch (e) {} }; setTimeout(f, 0); setTimeout(f, 150); setTimeout(f, 400); stickBottom(); } }
 const LOGO_SRC = (document.querySelector("#mlChats img") || {}).src || "";
@@ -393,8 +395,8 @@ function renderMini() {
   if (wasWorking && !w && !(agent && (agent.state === "stopped" || agent.state === "error"))) { showDone(); if (getPrefs().expandOnComplete && collapsed) setCollapsed(false); } // job finished
   wasWorking = w;
   const b = $("statusBtn"); b.hidden = !collapsed; if (!collapsed) return;
-  b.classList.remove("run", "ok", "off", "nudge", "done");
-  if (nudge) { b.classList.add("nudge"); b.innerHTML = '<svg viewBox="0 0 16 16"><path d="M6 3l5 5-5 5"/></svg>'; setTip("statusBtn", "Built " + nudge.name + " on “" + nudge.pageName + "” — click to go there"); return; }
+  b.classList.remove("run", "ok", "off", "nudge", "ask", "done");
+  if (askOpen) { b.classList.add("ask"); b.innerHTML = '<svg viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>'; setTip("statusBtn", "Clause needs your input — click to answer"); return; } if (nudge) { b.classList.add("nudge"); b.innerHTML = '<svg viewBox="0 0 16 16"><path d="M6 3l5 5-5 5"/></svg>'; setTip("statusBtn", "Built " + nudge.name + " on “" + nudge.pageName + "” — click to go there"); return; }
   b.innerHTML = '<span class="mk"><i class="orb"></i><img class="slogo" alt="" src="' + LOGO_SRC + '"><span class="wave"><i></i><i></i><i></i></span></span>'; b.insertAdjacentHTML("beforeend", capBadge());
   if (!online) { b.classList.add("off"); setTip("statusBtn", "Server offline — run: npm run live"); }
   else if (running()) { b.classList.add("run"); setTip("statusBtn", agent && agent.text ? agent.text : "Working…"); }
@@ -510,7 +512,7 @@ function render() {
   $("q").classList.toggle("on", q.length > 0); $("qn").textContent = q.length + " queued";
   $("ql").innerHTML = q.map(m => '<div class="qi">' + (m.targets && m.targets.length ? '<div class="chips">' + chipsOf(m) + "</div>" : "") + '<div class="tx">' + esc(m.note || m.text) + '</div><span class="ops"><button class="ib" data-send="' + m.id + '" title="Send"><svg viewBox="0 0 16 16"><path d="M13 3v6H3.5M6.5 6l-3 3 3 3"/></svg></button><button class="ib" data-del="' + m.id + '" title="Discard"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></span></div>').join("");
   const c = $("chat");
-  const lastAsk = [...hist].reverse().find(m => m.from === "claude" && m.ask); const pendingAsk = lastAsk && !hist.some(m => m.from === "you" && (m.t || 0) > (lastAsk.t || 0)) ? lastAsk : null;
+  const lastAsk = [...hist].reverse().find(m => m.from === "claude" && m.ask); const pendingAsk = lastAsk && !hist.some(m => m.from === "you" && (m.t || 0) > (lastAsk.t || 0)) && lastAsk.t !== askDismissed ? lastAsk : null; askCurT = lastAsk ? lastAsk.t : null; const wasAsk = askOpen; askOpen = !!pendingAsk; if (wasAsk !== askOpen) { try { renderMini(); } catch (e) {} }
   renderAsk(pendingAsk);
   if (!hist.length) c.innerHTML = '<div class="empty"><img class="elogo" alt="" src="' + LOGO_SRC + '"><b style="color:var(--fg2)">Hi, I\u2019m Clause.</b><div class="s sm" style="margin-top:4px">Your design sidekick here in Figma. Point at layers, tell me what should change, and I\u2019ll take it from there.</div><div class="s sm" style="margin-top:8px">\u23CE send \u00b7 \u2318\u23CE add to queue</div></div>';
   else c.innerHTML = hist.filter(m => m !== pendingAsk).map(m => {
@@ -536,7 +538,7 @@ async function loadMsgs() { try { try { const st = await (await fetch(BASE + "/s
 document.addEventListener("click", async e => {
   const cpb = e.target.closest("[data-cp]");
   if (cpb) { const t = MSG_TEXT[cpb.dataset.cp] || ""; let ok = false; try { await navigator.clipboard.writeText(t); ok = true; } catch (x) {} if (!ok) { try { const ta = document.createElement("textarea"); ta.value = t; ta.style.cssText = "position:fixed;opacity:0"; document.body.appendChild(ta); ta.select(); ok = document.execCommand("copy"); ta.remove(); } catch (x) {} } cpb.classList.add("ok"); cpb.title = ok ? "Copied" : "Could not copy"; setTimeout(() => { cpb.classList.remove("ok"); cpb.title = "Copy text"; }, 1200); return; }
-  const an = e.target.closest("[data-ans]"); if (an) { try { await api("/term/add", { text: an.dataset.ans }); await api("/term/send"); } catch (x) { toast("Server offline — npm run live"); } loadMsgs(); return; }
+  const dm = e.target.closest("[data-dismiss]"); if (dm) { askDismissed = askCurT; loadMsgs(); return; } const an = e.target.closest("[data-ans]"); if (an) { askDismissed = askCurT; try { await api("/term/add", { text: an.dataset.ans }); await api("/term/send"); } catch (x) { toast("Server offline — npm run live"); } loadMsgs(); return; }
   const g = e.target.closest("[data-go]"); if (g) { resolveId(g.dataset.go).then(id => post({ type: "locate", id, name: g.dataset.name || "", path: g.dataset.path || "" })); return; }
   const b = e.target.closest("[data-send],[data-del]"); if (!b) return;
   if (b.dataset.send) { await api("/term/send", { id: b.dataset.send }); if (getPrefs().collapseOnSend) setCollapsed(true); } else await api("/term/remove", { id: b.dataset.del });
@@ -550,7 +552,7 @@ $("qDiscardAll").onclick = async () => { if (!confirm("Discard all " + queued + 
 // ---- composer: message, optionally with the Figma selection attached (annotate mode)
 let annOn = true, sel = [], dropped = new Set(), promptWait = null;
 const targets = () => annOn ? sel.filter(n => !dropped.has(n.id)) : [];
-function renderAsk(m) { const el = $("askcard"); if (!el) return; if (!m) { el.hidden = true; el.innerHTML = ""; return; } const HAND = '<svg viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>'; const o = m.ask && m.ask.options && m.ask.options.length ? '<div class="opts">' + m.ask.options.map(x => '<button class="opt" data-ans="' + esc(x) + '">' + esc(x) + "</button>").join("") + "</div>" : ""; el.innerHTML = '<div class="ah">' + HAND + "Needs your input</div><div class=\"at\">" + esc(m.text) + "</div>" + o + '<div class="hint2">' + (o ? "Or type your own answer below" : "Type your answer below") + "</div>"; el.hidden = false; }
+function renderAsk(m) { const el = $("askcard"); if (!el) return; if (!m) { el.hidden = true; el.innerHTML = ""; if (askOpen) { askOpen = false; try { renderMini(); } catch (e) {} } return; } const HAND = '<svg viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>'; const o = m.ask && m.ask.options && m.ask.options.length ? '<div class="opts">' + m.ask.options.map(x => '<button class="opt" data-ans="' + esc(x) + '">' + esc(x) + "</button>").join("") + "</div>" : ""; el.innerHTML = '<div class="ah">' + HAND + "Needs your input<button class=\"adm\" data-dismiss=\"1\" title=\"Dismiss\" style=\"margin-left:auto;background:none;border:0;color:#9a9a9f;font-size:14px;line-height:1;cursor:pointer;padding:0 2px\">×</button></div><div class=\"at\">" + esc(m.text) + "</div>" + o + '<div class="hint2">' + (o ? "Or type your own answer below" : "Type your answer below") + "</div>"; el.hidden = false; if (!askOpen) { askOpen = true; try { renderMini(); } catch (e) {} } }
 function renderComposer() {
   const t = targets(); $("ann").classList.toggle("on", annOn); $("ann").innerHTML = annOn ? '<svg viewBox="0 0 24 24" stroke-width="2"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>' : '<svg viewBox="0 0 24 24" stroke-width="2"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>'; $("ann").title = annOn ? "Attaching the Figma selection (click to stop)" : "Not attaching the selection (click to attach)"; $("selrow").classList.toggle("on", annOn);
   $("selrow").querySelectorAll(".chip").forEach(c => c.remove()); $("selhint").hidden = t.length > 0;
