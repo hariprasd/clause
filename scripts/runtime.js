@@ -426,7 +426,7 @@ async function swapJobInner(spec) {
         out.remap.push({ from: w.target, to: inst.id }); discard(n); out.done.push(inst.id); } catch (e) { warnings.push("replaceLib " + w.target + ": " + String((e && e.message) || e).slice(0, 120)); } }
     return out; }
   if (spec.swapComp) { // swapComp: {to:<component id>, ids:[instance ids]} → swapComponent on existing instances (keeps size)
-    const to = await figma.getNodeByIdAsync(spec.swapComp.to); out.done = 0;
+    const to = /^key:/.test(spec.swapComp.to) ? await figma.importComponentByKeyAsync(spec.swapComp.to.slice(4)) : await figma.getNodeByIdAsync(spec.swapComp.to); out.done = 0;
     for (const id of spec.swapComp.ids) { try { const n = await figma.getNodeByIdAsync(id); if (!n || n.type !== "INSTANCE") continue; const W = n.width, H = n.height; n.swapComponent(to); n.resize(W, H); out.done++; } catch (e) { warnings.push("swapComp " + id + ": " + String((e && e.message) || e).slice(0, 80)); } }
     return out; }
   if (spec.swapMarks) { // swapMarks: {map:{"<old node name>":"<component id>"}, ids:[node ids]} → replace each hand-made frame with an instance of the mapped component, keeping index, size and layout role
@@ -436,12 +436,74 @@ async function swapJobInner(spec) {
         for (const k of ["layoutAlign", "layoutGrow", "layoutPositioning"]) { try { inst[k] = n[k]; } catch (e) {} } if (n.layoutPositioning === "ABSOLUTE") { inst.x = n.x; inst.y = n.y; }
         out.remap.push({ from: id, to: inst.id }); discard(n); out.done++; } catch (e) { warnings.push("mark " + id + ": " + String((e && e.message) || e).slice(0, 80)); } }
     return out; }
+  if (spec.listAudit) { // listAudit: {root, component?, apply?:[{ids,h,pad:[t,r,b,l]}]} → each "List Item" instance: props, h, padding, ancestor chain; apply sets height + padding on the instance
+    const A = spec.listAudit; out.applied = 0;
+    if (A.apply) { for (const g of A.apply) for (const id of g.ids) { const n = await figma.getNodeByIdAsync(id); if (!n) continue; n.paddingTop = g.pad[0]; n.paddingRight = g.pad[1]; n.paddingBottom = g.pad[2]; n.paddingLeft = g.pad[3]; if (Math.round(n.height) !== g.h) { n.layoutSizingVertical = "FIXED"; n.resize(n.width, g.h); } out.applied++; } return out; }
+    const root = await figma.getNodeByIdAsync(A.root);
+    out.items = root.findAll(x => x.type === "INSTANCE" && x.name === (A.component || "List Item") && !x.removed).map(x => { const cp = {}; for (const k in x.componentProperties) cp[k.split("#")[0]] = x.componentProperties[k].value; const chain = []; let q = x.parent; while (q && q.type !== "PAGE" && chain.length < 7) { chain.push(q.name + (("strokes" in q && q.strokes.length) ? "[s]" : "")); q = q.parent; } const t = x.findOne(y => y.type === "TEXT"); return { id: x.id, w: Math.round(x.width), h: Math.round(x.height), pad: [x.paddingTop, x.paddingRight, x.paddingBottom, x.paddingLeft], sv: x.layoutSizingVertical, cp, text: t && t.characters.slice(0, 30), chain }; });
+    return out; }
   if (spec.findIn) { // findIn: {root, re, max} → matching descendants (id, name, size, parent name/id, first child type, fills)
     const root = await figma.getNodeByIdAsync(spec.findIn.root), re = new RegExp(spec.findIn.re, "i");
     out.found = root.findAll(x => { try { return re.test(x.name) && !x.removed; } catch (e) { return false; } }).slice(0, spec.findIn.max || 400).map(x => { const f = ("fills" in x && x.fills !== figma.mixed) ? x.fills.filter(q => q.type === "SOLID").map(q => [q.color.r, q.color.g, q.color.b].map(v => Math.round(v * 255)).join(",")) : []; let top = x; while (top.parent && top.parent.id !== spec.findIn.root && top.parent.type !== "PAGE") top = top.parent;
       return { id: x.id, n: x.name, t: x.type, w: Math.round(x.width), h: Math.round(x.height), p: x.parent && x.parent.name, pid: x.parent && x.parent.id, screen: top.name, f: f.slice(0, 1), c: x.children ? x.children.length : 0 }; });
     return out; }
   if (spec.fileKey) { out.fileKey = figma.fileKey || null; out.fileName = figma.root.name; return out; } // fileKey: only exposed to some plugin types
+  if (spec.shiftChildren) { // shiftChildren: {parent, dx, dy?, skip?: regex on name} → move every child of parent by (dx,dy)
+    const P = spec.shiftChildren, par = await figma.getNodeByIdAsync(P.parent), re = P.skip ? new RegExp(P.skip, "i") : null; out.moved = 0; for (const c of par.children) { if (re && re.test(c.name)) continue; c.x += P.dx || 0; c.y += P.dy || 0; out.moved++; } return out; }
+  if (spec.linkTexts) { // linkTexts: {roots:[ids]} → every TEXT whose whole content is an http(s) URL becomes a hyperlink to itself
+    out.linked = 0; for (const id of spec.linkTexts.roots) { const n = await figma.getNodeByIdAsync(id); if (!n || !n.findAll) continue; for (const x of n.findAll(q => q.type === "TEXT" && /^https?:\/\/\S+$/.test(q.characters.trim()))) { try { x.setRangeHyperlink(0, x.characters.length, { type: "URL", value: x.characters.trim() }); out.linked++; } catch (e) { warnings.push("link: " + String((e && e.message) || e).slice(0, 80)); } } } return out; }
+  if (spec.tokenAudit) { // tokenAudit: {root} → hand-built nodes (outside instances) with raw fills/strokes/padding/gap/radius/text style
+    const R = await figma.getNodeByIdAsync(spec.tokenAudit.root); const rows = [];
+    const walk = n => { if (n.type === "INSTANCE") return; const raw = [], bv = n.boundVariables || {};
+      if ("fills" in n && n.fills !== figma.mixed) for (const f of n.fills) if (f.type === "SOLID" && f.visible !== false && !(f.boundVariables && f.boundVariables.color)) raw.push("fill");
+      if ("strokes" in n) for (const f of n.strokes) if (f.type === "SOLID" && f.visible !== false && !(f.boundVariables && f.boundVariables.color)) raw.push("stroke");
+      if ("layoutMode" in n && n.layoutMode !== "NONE") { if (n.itemSpacing && !bv.itemSpacing) raw.push("gap" + n.itemSpacing); for (const k of ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]) if (n[k] && !bv[k]) raw.push(k.replace("padding", "p") + n[k]); }
+      if ("cornerRadius" in n && n.cornerRadius && !bv.topLeftRadius) raw.push("r" + String(n.cornerRadius));
+      if (n.type === "TEXT" && !n.textStyleId) raw.push("textStyle");
+      if (raw.length) rows.push(n.id + " " + n.name + " " + raw.join(","));
+      if (n.children) n.children.forEach(walk); };
+    if (R) walk(R); out.audit = rows; return out;
+  }
+  if (spec.bindVars) { // bindVars: [{ids,key,field}] field = itemSpacing|padding*|radius|fill|stroke; key = variable key from ds/variable-keys.json
+    let k = 0;
+    for (const b of spec.bindVars) { const v = await figma.variables.importVariableByKeyAsync(b.key);
+      for (const id of b.ids) { const n = await figma.getNodeByIdAsync(id); if (!n) continue;
+        if (b.field === "radius") for (const c of ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"]) n.setBoundVariable(c, v);
+        else if (b.field === "fill" || b.field === "stroke") { const key = b.field === "fill" ? "fills" : "strokes"; n[key] = n[key].map(p => p.type === "SOLID" ? figma.variables.setBoundVariableForPaint(p, "color", v) : p); }
+        else n.setBoundVariable(b.field, v);
+        k++; } }
+    out.bound = k; return out;
+  }
+  if (spec.pillText) { // pillText: {root,size,name?} → font size of the text inside every Code Pill under root
+    const R = await figma.getNodeByIdAsync(spec.pillText.root); let k = 0;
+    if (R && R.findAll) for (const p of R.findAll(n => n.type === "INSTANCE" && n.name === (spec.pillText.name || "Code Pill"))) { if (spec.pillText.radiusKey) { const rv = await figma.variables.importVariableByKeyAsync(spec.pillText.radiusKey); for (const c of ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"]) p.setBoundVariable(c, rv); } else if (spec.pillText.radius != null) p.cornerRadius = spec.pillText.radius; const t = p.findOne(n => n.type === "TEXT"); if (!t || spec.pillText.size == null) { k++; continue; } await figma.loadFontAsync(t.fontName); t.fontSize = spec.pillText.size; k++; }
+    out.pills = k; return out;
+  }
+  if (spec.setLinks) { // setLinks: {donor, items:[{id,url}]} → each text takes the donor's text, look and opacity, then links to url (donor = an already-linked cell)
+    const d = await figma.getNodeByIdAsync(spec.setLinks.donor); out.linked = 0; if (!d || d.type !== "TEXT") { warnings.push("setLinks: donor is not a text"); return out; }
+    await figma.loadFontAsync(d.fontName); for (const it of spec.setLinks.items) { const n = await figma.getNodeByIdAsync(it.id); if (!n || n.type !== "TEXT") { warnings.push("setLinks: no text " + it.id); continue; } try { await figma.loadFontAsync(n.fontName); n.fontName = d.fontName; n.characters = d.characters; n.fills = JSON.parse(JSON.stringify(d.fills)); n.textDecoration = d.textDecoration; n.opacity = d.opacity; n.setRangeHyperlink(0, n.characters.length, { type: "URL", value: it.url }); out.linked++; } catch (e) { warnings.push("setLinks " + it.id + ": " + String((e && e.message) || e).slice(0, 80)); } } return out; }
+  if (spec.wrapGroup) { // wrapGroup: {ids:[...], name?} → each node is wrapped in its own group (name "" by default, Figma shows "Group"); out.groups = new group ids
+    out.groups = []; for (const id of spec.wrapGroup.ids) { const n = await figma.getNodeByIdAsync(id); if (!n || !n.parent) { warnings.push("wrapGroup: no node " + id); continue; } try { const g = figma.group([n], n.parent); g.name = spec.wrapGroup.name || ""; out.groups.push(g.id); } catch (e) { warnings.push("wrapGroup " + id + ": " + String((e && e.message) || e).slice(0, 80)); } } return out; }
+  if (spec.listKids) { // listKids: {parent} → [{id,n,t,x,y,w,h}] direct children (absolute x/y)
+    const P = await figma.getNodeByIdAsync(spec.listKids.parent); out.kids = P && P.children ? P.children.map(c => ({ id: c.id, n: c.name, t: c.type, x: Math.round(c.absoluteTransform[0][2]), y: Math.round(c.absoluteTransform[1][2]), w: Math.round(c.width), h: Math.round(c.height) })) : []; return out; }
+  if (spec.readTexts) { // readTexts: {roots:[ids], max?:12, minSize?:14} → first visible text strings (largest fonts first) per root
+    out.texts = {}; for (const id of spec.readTexts.roots) { const n = await figma.getNodeByIdAsync(id); if (!n || !n.findAll) continue; const ts = n.findAll(x => x.type === "TEXT" && x.visible !== false && x.characters.trim() && x.absoluteRenderBounds).map(x => ({ i: x.id, c: x.characters.slice(0, 70), s: x.fontSize === figma.mixed ? 0 : x.fontSize, y: Math.round(x.absoluteBoundingBox.y) })); ts.sort((a, b) => b.s - a.s || a.y - b.y); out.texts[id] = (spec.readTexts.byY ? ts.sort((a, b) => a.y - b.y || 0) : ts).slice(0, spec.readTexts.max || 8).map(t => t.s + ":" + t.c + (spec.readTexts.ids ? " @" + t.i : "")); } return out; }
+  if (spec.anonymise) { // anonymise: {sources?:[ids] (cloned, renamed " · anon"), targets?:[ids] (already cloned), map:[[find,repl]], hue?:{from:[lo,hi],by:deg}} → text/name replacement + hue shift of saturated colours on the clones
+    const A = spec.anonymise, map = A.map || [], hue = A.hue; out.clones = []; const texts = new Set();
+    const rep = t => { let r = t; for (const [f, v] of map) r = r.split(f).join(v); return r; };
+    const rgb2hsl = c => { const mx = Math.max(c.r, c.g, c.b), mn = Math.min(c.r, c.g, c.b), l = (mx + mn) / 2; let h = 0, s = 0; const d = mx - mn; if (d) { s = l > .5 ? d / (2 - mx - mn) : d / (mx + mn); h = mx === c.r ? (c.g - c.b) / d + (c.g < c.b ? 6 : 0) : mx === c.g ? (c.b - c.r) / d + 2 : (c.r - c.g) / d + 4; h *= 60; } return { h, s, l }; };
+    const hsl2rgb = ({ h, s, l }) => { const f = n => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }; return { r: f(0), g: f(8), b: f(4) }; };
+    const shift = async (paint, node) => { if (paint.type !== "SOLID" || !hue) return paint; let c = paint.color; const b = paint.boundVariables && paint.boundVariables.color; if (b) { try { const v = await figma.variables.getVariableByIdAsync(b.id); const r = v.resolveForConsumer(node); if (r && r.value && r.value.r != null) c = r.value; } catch (e) {} }
+      const q = rgb2hsl(c); if (q.s < .12 || q.h < hue.from[0] || q.h > hue.from[1]) return paint; q.h = (q.h + hue.by + 360) % 360; return { type: "SOLID", color: hsl2rgb(q), opacity: paint.opacity == null ? 1 : paint.opacity, visible: paint.visible, blendMode: paint.blendMode }; };
+    let roots = [];
+    if (A.sources) { let ox = 0; for (const id of A.sources) { const n = await figma.getNodeByIdAsync(id); if (!n) { warnings.push("anon: no node " + id); continue; } const c = n.clone(); const pg = figma.currentPage; pg.appendChild(c); c.name = rep(n.name) + " · anon"; c.x = (A.x0 == null ? 60000 : A.x0) + ox; c.y = A.y0 == null ? 0 : A.y0; ox += c.width + 200; roots.push(c); out.clones.push({ from: id, id: c.id, name: c.name }); } }
+    for (const id of (A.targets || [])) { const n = await figma.getNodeByIdAsync(id); if (n) roots.push(n); }
+    for (const r of roots) { const all = [r, ...r.findAll(() => true)];
+      for (const x of all) { try { if (x.type === "TEXT") { const t = x.characters, nt = rep(t); if (t.length) { for (const f of x.getRangeAllFontNames(0, t.length)) await figma.loadFontAsync(f); if (nt !== t) x.characters = nt; } texts.add(x.characters); } else if (x !== r) { const nn = rep(x.name); if (nn !== x.name) x.name = nn; } } catch (e) { warnings.push("anon text: " + String((e && e.message) || e).slice(0, 80)); }
+        if (hue) { try { if ("fills" in x && x.fills !== figma.mixed && x.fills.length) { const nf = []; for (const f of x.fills) nf.push(await shift(f, x)); x.fills = nf; } if ("strokes" in x && x.strokes.length) { const ns = []; for (const f of x.strokes) ns.push(await shift(f, x)); x.strokes = ns; } } catch (e) { warnings.push("anon paint: " + String((e && e.message) || e).slice(0, 80)); } } } }
+    if (A.cleanup) for (const x of figma.currentPage.children.filter(q => q.type === "TEXT" && q.characters === A.cleanup)) { x.remove(); out.removed = (out.removed || 0) + 1; }
+    for (const L of (A.logos || [])) { try { const h = await figma.getNodeByIdAsync(L.hide), par = await figma.getNodeByIdAsync(L.parent); if (!h || !par) { warnings.push("logo: missing " + L.hide); continue; } const f = { family: L.family || "Inter", style: L.style || "Regular" }; await figma.loadFontAsync(f); const t = figma.createText(); t.fontName = f; t.characters = L.text; t.fontSize = L.size || 24; t.letterSpacing = { value: -2, unit: "PERCENT" }; const ref = par.findOne(x => x.type === "VECTOR" && x.fills && x.fills.length); const sw = h.findOne(x => x.type === "VECTOR" && x.fills && x.fills !== figma.mixed && x.fills.length); t.fills = sw ? sw.fills : [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }]; h.visible = false; let rt = par; while (rt && (rt.type === "INSTANCE" || String(rt.id).startsWith("I"))) rt = rt.parent; const hb = h.absoluteBoundingBox, rb = rt.absoluteBoundingBox; rt.appendChild(t); if ("layoutMode" in rt && rt.layoutMode !== "NONE") t.layoutPositioning = "ABSOLUTE"; t.x = hb.x - rb.x; t.y = hb.y - rb.y + (hb.height - t.height) / 2; out.logo = (out.logo || 0) + 1; } catch (e) { warnings.push("logo: " + String((e && e.message) || e).slice(0, 90)); } }
+    out.texts = [...texts].filter(t => t.trim()).slice(0, 4000); return out; }
   if (spec.darkMode) { // darkMode: {target, mode?: /dark/i} → set the explicit variable mode (dark) on a node for every colour collection used inside it
     const n = await figma.getNodeByIdAsync(spec.darkMode.target), re = new RegExp(spec.darkMode.mode || "dark", "i"); const seen = new Set(); out.modes = [];
     const scan = [n, ...(n.findAll ? n.findAll(() => true) : [])];
@@ -466,6 +528,86 @@ async function swapJobInner(spec) {
     const R = spec.setByName; out.done = 0;
     for (const rid of R.roots) { const root = await figma.getNodeByIdAsync(rid); if (!root) continue;
       for (const inst of root.findAll(x => { try { return x.name === R.inst; } catch (e) { return false; } })) { try { for (const c of inst.findAll(x => { try { return x.name === R.child; } catch (e) { return false; } })) { for (const [k, v] of Object.entries(R.props)) setP(c, k, v); } out.done++; } catch (e) { warnings.push("setByName " + inst.id + ": " + String((e && e.message) || e).slice(0, 80)); } } }
+    return out; }
+  if (spec.bulkProps) { // bulkProps: {set:"<component set name>", where:{Prop:value}, to:{Prop:value}, dry?} → every matching instance on every page (nested ones too)
+    const R = spec.bulkProps, norm = x => String(x).split("#")[0]; out.found = 0; out.changed = 0; out.pages = {};
+    await figma.loadAllPagesAsync();
+    for (const pg of (R.pageOnly ? [figma.currentPage] : figma.root.children)) { if (R.skipPages && new RegExp(R.skipPages, "i").test(pg.name)) { (out.skippedPageNames = out.skippedPageNames || []).push(pg.name); continue; } let n = 0; let hits = [];
+      try { hits = pg.findAllWithCriteria({ types: ["INSTANCE"] }); } catch (e) { warnings.push("scan " + pg.name + ": " + e.message); continue; }
+      for (const inst of hits) { try { const mc = await inst.getMainComponentAsync(); const setName = mc && mc.parent && mc.parent.type === "COMPONENT_SET" ? mc.parent.name : (mc && mc.name); if (setName !== R.set) continue;
+          const defs = inst.componentProperties; const ok = Object.entries(R.where).every(([k, v]) => { const key = Object.keys(defs).find(d => norm(d) === k); return key && String(defs[key].value) === String(v); }); if (!ok) continue;
+          if (R.skipIn) { const re = new RegExp(R.skipIn, "i"); let up = inst.parent, skip = false; while (up && up.type !== "PAGE") { if (re.test(up.name)) { skip = true; break; } up = up.parent; } if (skip) { out.skipped = (out.skipped || 0) + 1; (out.skippedPages = out.skippedPages || {})[pg.name] = (out.skippedPages[pg.name] || 0) + 1; continue; } }
+          { const sk = Object.keys(defs).find(d => norm(d) === "Size"); const sv = sk ? String(defs[sk].value) : "?"; (out.sizes = out.sizes || {})[sv] = (out.sizes[sv] || 0) + 1; }
+          out.found++; n++; if (R.dry) continue;
+          const o = {}; for (const [k, v] of Object.entries(R.to)) { const key = Object.keys(defs).find(d => norm(d) === k) || k; o[key] = v; } try { inst.setProperties(o); } catch (e0) { if (!R.viaSet) throw e0; // older copy of the component: swap to the matching variant of the current set
+            const cs = await figma.importComponentSetByKeyAsync(R.viaSet); const want = Object.fromEntries(Object.entries(inst.componentProperties).map(([k, v]) => [norm(k), String(v.value)])); for (const [k, v] of Object.entries(R.to)) want[norm(k)] = v;
+            const vv = cs.children.find(c => c.type === "COMPONENT" && c.name.split(",").every(pr => { const [k, v] = pr.split("=").map(z => z.trim()); return want[k] == null || want[k] === v; })); if (!vv) throw e0; inst.swapComponent(vv); (out.swapped2 = out.swapped2 || []).push(inst.id); }
+          out.changed++;
+        } catch (e) { warnings.push("bulk " + inst.id + ": " + String((e && e.message) || e).slice(0, 90)); } }
+      if (n) out.pages[pg.name] = n; }
+    return out; }
+  if (spec.hugToggleColumns) { // hugToggleColumns: {dry?, pageOnly?, names?:{header,cell,inner}} → every table column frame (Col Header Cell + Table cells) whose cells hold a Toggle gets hug sizing both ways
+    out.found = []; out.changed = 0; await figma.loadAllPagesAsync();
+    for (const pg of (spec.hugToggleColumns.pageOnly ? [figma.currentPage] : figma.root.children)) { let hits = []; try { hits = pg.findAllWithCriteria({ types: ["FRAME"] }); } catch (e) { warnings.push("scan " + pg.name + ": " + e.message); continue; }
+      for (const f of hits) { try { if (f.layoutMode !== "VERTICAL" || !f.children.length || f.children[0].name !== ((spec.hugToggleColumns.names || {}).header || "Col Header Cell")) continue;
+          const cells = f.children.filter(c => c.type === "INSTANCE" && c.name === ((spec.hugToggleColumns.names || {}).cell || "Table cell")); if (!cells.length || !cells.every(c => c.findOne(x => x.type === "INSTANCE" && x.name === ((spec.hugToggleColumns.names || {}).inner || "Toggle")))) continue;
+          if (f.layoutSizingHorizontal === "HUG" && f.layoutSizingVertical === "HUG") continue;
+          out.found.push(f.id); if (spec.hugToggleColumns.dry) continue; f.layoutSizingHorizontal = "HUG"; f.layoutSizingVertical = "HUG"; out.changed++;
+        } catch (e) { warnings.push("hug " + f.id + ": " + String((e && e.message) || e).slice(0, 90)); } } }
+    return out; }
+  if (spec.dumpLinks) { // dumpLinks: {roots:[ids]} → every text with a hyperlink: {frame, text, link:{type,value}}
+    out.links = [];
+    for (const rid of spec.dumpLinks.roots) { const root = await figma.getNodeByIdAsync(rid); if (!root) continue;
+      for (const t of root.findAll(x => x.type === "TEXT")) { try { const segs = t.getStyledTextSegments(["hyperlink"]); for (const sg of segs) if (sg.hyperlink) out.links.push({ f: root.name + "|" + rid, t: t.characters.slice(sg.start, sg.end), l: sg.hyperlink }); } catch (e) {} } }
+    return out; }
+  if (spec.featureIndex) { // featureIndex: {source, name, x, y, title, desc, columns:[[{title, items:[{t,url|null}]}]], muteOpacity} → clones an index frame's look into a new frame of category blocks; unlinked items are muted
+    const F = spec.featureIndex, src = await figma.getNodeByIdAsync(F.source); if (!src) { warnings.push("missing source"); return out; }
+    const f = src.clone(); f.name = F.name; f.x = F.x; f.y = F.y; (src.parent || figma.currentPage).appendChild(f);
+    const jump = f.findOne(x => x.name === "Jump to" && x.parent === f); if (jump) jump.remove();
+    const hdr = f.findOne(x => x.name === "Header" && x.parent === f); const tt = hdr.findOne(x => x.name === "Title"), dd = hdr.findOne(x => x.name === "Description");
+    for (const [n, v] of [[tt, F.title], [dd, F.desc]]) { await figma.loadFontAsync(n.fontName); n.characters = v; try { n.setRangeHyperlink(0, v.length, null); } catch (e) {} }
+    const cols = f.findOne(x => x.name === "Columns" && x.parent === f); const col0 = cols.children[0], block0 = col0.children[0], links0 = block0.findOne(x => x.name === "Links"), row0 = links0.children[0];
+    const colT = col0.clone(), blockT = block0.clone(), rowT = row0.clone(); for (const c of [...colT.children]) c.remove();
+    for (const c of [...cols.children]) c.remove();
+    const idxT = rowT.findOne(x => x.name === "Index"), lnkT = rowT.findOne(x => x.name === "Link"), nameT = blockT.findOne(x => x.name === "Page name");
+    await figma.loadFontAsync(idxT.fontName); await figma.loadFontAsync(lnkT.fontName); await figma.loadFontAsync(nameT.fontName);
+    let linked = 0, muted = 0;
+    for (const [ci, cats] of F.columns.entries()) { const col = colT.clone(); col.name = "Column " + (ci + 1); cols.appendChild(col); col.layoutSizingHorizontal = "FILL";
+      for (const cat of cats) { const b = blockT.clone(); b.name = cat.title; col.appendChild(b); b.layoutSizingHorizontal = "FILL";
+        const pn = b.findOne(x => x.name === "Page name"); pn.characters = cat.title; const links = b.findOne(x => x.name === "Links"); for (const c of [...links.children]) c.remove();
+        cat.items.forEach((it, i) => { const r = rowT.clone(); r.name = it.t; links.appendChild(r); r.layoutSizingHorizontal = "FILL";
+          const ix = r.findOne(x => x.name === "Index"), lk = r.findOne(x => x.name === "Link"); ix.characters = String(i + 1).padStart(2, "0"); lk.characters = it.t;
+          try { lk.setRangeHyperlink(0, it.t.length, null); } catch (e) {}
+          if (it.url) { lk.setRangeHyperlink(0, it.t.length, { type: "URL", value: it.url }); linked++; }
+          else { lk.textDecoration = "NONE"; const fl = JSON.parse(JSON.stringify(lk.fills)); for (const p of fl) p.opacity = (p.opacity == null ? 1 : p.opacity) * (F.muteOpacity || 0.4); lk.fills = fl; const fi = JSON.parse(JSON.stringify(ix.fills)); for (const p of fi) p.opacity = (p.opacity == null ? 1 : p.opacity) * (F.muteOpacity || 0.4); ix.fills = fi; muted++; } }); } }
+    colT.remove(); blockT.remove(); rowT.remove();
+    f.layoutSizingVertical = "HUG"; out.frame = f.id; out.linked = linked; out.muted = muted; out.roots.push(f.id);
+    return out; }
+  if (spec.featureTable) { // featureTable: {target, width, keys:{bg,text,muted,border}, fonts?:{serif,sans,sansMedium}, labels?:[first,second column], title, desc, columns:[[{title, rows:[{t, fig, plat}]}]]} → rebuilds the target frame in place as a table index (Feature | first link | second link), off-white bg, off-black text, sans links
+    const F = spec.featureTable, f = await figma.getNodeByIdAsync(F.target); if (!f) { warnings.push("missing target"); return out; }
+    const vr = {}; for (const k of Object.keys(F.keys)) vr[k] = await figma.variables.importVariableByKeyAsync(F.keys[k]);
+    const paint = k => figma.variables.setBoundVariableForPaint({ type: "SOLID", color: { r: 0, g: 0, b: 0 } }, "color", vr[k]);
+    const FN = F.fonts || {}, L1 = (F.labels || [])[0] || "Figma", L2 = (F.labels || [])[1] || "Product"; const SER = FN.serif || { family: "Inter", style: "Regular" }, SANS = FN.sans || { family: "Inter", style: "Regular" }, SANSM = FN.sansMedium || { family: "Inter", style: "Medium" };
+    for (const fn of [SER, SANS, SANSM]) { try { await figma.loadFontAsync(fn); } catch (e) { warnings.push("font " + fn.family + " " + fn.style + ": " + e.message); } }
+    const txt = (str, fn, size, col, o = {}) => { const t = figma.createText(); t.fontName = fn; t.characters = str; t.fontSize = size; t.fills = [paint(col)]; if (o.caps) { t.textCase = "UPPER"; t.letterSpacing = { value: 6, unit: "PERCENT" }; } if (o.name) t.name = o.name; t.textAutoResize = o.fixed ? "HEIGHT" : "WIDTH_AND_HEIGHT"; if (o.fixed) t.resize(o.fixed, t.height); return t; };
+    const box = (name, dir, gap) => { const x = figma.createFrame(); x.name = name; x.fills = []; x.layoutMode = dir; x.itemSpacing = gap; x.primaryAxisSizingMode = "AUTO"; x.counterAxisSizingMode = "AUTO"; x.clipsContent = false; return x; };
+    for (const c of [...f.children]) c.remove();
+    try { for (const cid of Object.keys(f.explicitVariableModes || {})) f.clearExplicitVariableModeForCollection(await figma.variables.getVariableCollectionByIdAsync(cid)); } catch (e) { warnings.push("modes: " + e.message); }
+    f.fills = [paint("bg")]; f.layoutMode = "VERTICAL"; f.itemSpacing = 96; f.paddingLeft = f.paddingRight = f.paddingTop = f.paddingBottom = 120; f.resize(F.width, f.height); f.layoutSizingVertical = "HUG"; f.layoutSizingHorizontal = "FIXED"; f.gradient = null;
+    const hdr = box("Header", "VERTICAL", 20); f.appendChild(hdr); hdr.layoutSizingHorizontal = "FILL";
+    hdr.appendChild(txt(F.title, SER, 88, "text", { name: "Title" })); hdr.appendChild(txt(F.desc, SANS, 20, "muted", { name: "Description" }));
+    const cols = box("Columns", "HORIZONTAL", 64); f.appendChild(cols); cols.layoutSizingHorizontal = "FILL"; cols.counterAxisAlignItems = "MIN";
+    const link = (label, url) => { const t = txt(label, SANS, 15, "text", { name: label }); t.setRangeHyperlink(0, label.length, { type: "URL", value: url }); t.textDecoration = "UNDERLINE"; return t; };
+    let nl = 0, np = 0, nrows = 0;
+    for (const [ci, cats] of F.columns.entries()) { const col = box("Column " + (ci + 1), "VERTICAL", 64); cols.appendChild(col); col.layoutSizingHorizontal = "FILL";
+      for (const cat of cats) { const blk = box(cat.title, "VERTICAL", 16); col.appendChild(blk); blk.layoutSizingHorizontal = "FILL"; blk.appendChild(txt(cat.title, SER, 34, "text", { name: "Category" }));
+        const mk = (name, hdrRow) => { const r = box(name, "HORIZONTAL", 12); blk.appendChild(r); r.layoutSizingHorizontal = "FILL"; r.counterAxisAlignItems = "CENTER"; r.paddingTop = r.paddingBottom = hdrRow ? 8 : 10; r.strokes = [paint("border")]; r.strokeTopWeight = 0; r.strokeLeftWeight = 0; r.strokeRightWeight = 0; r.strokeBottomWeight = 1; r.strokeAlign = "INSIDE"; return r; };
+        const fixedCell = (r, node, cw) => { const w = figma.createFrame(); w.name = "Cell"; w.fills = []; w.layoutMode = "HORIZONTAL"; w.primaryAxisSizingMode = "FIXED"; w.counterAxisSizingMode = "AUTO"; w.resize(cw, 10); w.appendChild(node); r.appendChild(w); w.layoutSizingHorizontal = "FIXED"; w.layoutSizingVertical = "HUG"; };
+        const h = mk("Table header", true); const hf = txt("Feature", SANSM, 11, "muted", { caps: true }); h.appendChild(hf); hf.layoutGrow = 1; for (const [lb, w] of [[L1, 64], [L2, 78]]) { const t = txt(lb, SANSM, 11, "muted", { caps: true }); fixedCell(h, t, w); }
+        for (const row of cat.rows) { const r = mk(row.t, false); nrows++; const any = !!(row.fig || row.plat);
+          const ft = txt(row.t, SER, 21, any ? "text" : "muted", { name: "Feature" }); r.appendChild(ft); ft.layoutGrow = 1; ft.textAutoResize = "HEIGHT";
+          for (const [lb, url, w] of [[L1, row.fig, 64], [L2, row.plat, 78]]) { const t = url ? link(lb, url) : txt("\u2014", SANS, 15, "muted", { name: "None" }); fixedCell(r, t, w); if (url) { if (lb === L1) nl++; else np++; } } } } }
+    out.frame = f.id; out.rows = nrows; out.figma = nl; out.second = np; out.roots.push(f.id);
     return out; }
   if (spec.apiProbe) { out.api = { commitUndo: typeof figma.commitUndo, triggerUndo: typeof figma.triggerUndo, documentchange: typeof figma.on, loadAllPages: typeof figma.loadAllPagesAsync }; return out; }
   if (spec.textResetIn) { // textResetIn: {roots, name} → text layers inside every node with that name get alignment + sizing back from the main component (undo of textAlignIn)
@@ -548,8 +690,12 @@ async function swapJobInner(spec) {
         for (const e of w.edit) { const t = await figma.getNodeByIdAsync(e.id); if (!t) { warnings.push("edit target missing " + e.id); continue; }
           if (e.text != null) { const tn = t.type === "TEXT" ? t : t.findOne(x => x.type === "TEXT"); await figma.loadFontAsync(tn.fontName); setP(tn, "characters", e.text); }
           if (e.visible != null) setP(t, "visible", !!e.visible);
+          if (e.name != null) t.name = e.name;
+          if (e.addInstance) { try { const A = e.addInstance, par = A.parent ? await figma.getNodeByIdAsync(A.parent) : t, comp = await figma.importComponentByKeyAsync(A.key), inst = comp.createInstance(); par.insertChild(A.index == null ? par.children.length : A.index, inst); if (A.name) inst.name = A.name; if (A.props) { const defs = inst.componentProperties, o = {}; for (const [k, v] of Object.entries(A.props)) { const full = Object.keys(defs).find(d => d.split("#")[0] === k) || k; o[full] = defs[full] && defs[full].type === "BOOLEAN" ? (v === true || v === "true") : v; } inst.setProperties(o); } if (A.set) { if (A.set.layoutSizingHorizontal) inst.layoutSizingHorizontal = A.set.layoutSizingHorizontal; if (A.set.layoutSizingVertical) inst.layoutSizingVertical = A.set.layoutSizingVertical; } out.added = (out.added || []).concat(inst.id); } catch (er) { warnings.push("addInstance: " + String((er && er.message) || er).slice(0, 100)); } }
+          if (e.set) { for (const [k, v] of Object.entries(e.set)) { try { if (k === "size") t.resize(v[0] == null ? t.width : v[0], v[1] == null ? t.height : v[1]); else if (["layoutMode","itemSpacing","paddingLeft","paddingRight","paddingTop","paddingBottom","layoutSizingHorizontal","layoutSizingVertical","primaryAxisAlignItems","counterAxisAlignItems","opacity","clipsContent","cornerRadius","x","y","layoutPositioning","layoutWrap","primaryAxisSizingMode","counterAxisSizingMode","layoutGrow","layoutAlign"].includes(k)) t[k] = v; else warnings.push("set: unsupported " + k); } catch (er) { warnings.push("set " + k + ": " + String((er && er.message) || er).slice(0, 80)); } } }
+          if (e.cloneAfter) { const k = t.clone(); t.parent.insertChild(t.parent.children.indexOf(t) + 1, k); out.remap.push({ from: t.id, to: k.id }); }
           if (e.copyFillFrom) { const src = await figma.getNodeByIdAsync(e.copyFillFrom); if (src && "fills" in src) { const tn = e.textOnly ? (t.type === "TEXT" ? t : t.findOne(x => x.type === "TEXT")) : t; tn.fills = src.fills; } }
-          if (e.compProps) { const norm = x => String(x).replace(/[^a-z0-9 ]/gi, "").trim().toLowerCase(); const defs = t.componentProperties, o = {}; for (const [k, v] of Object.entries(e.compProps)) { const full = Object.keys(defs).find(d => norm(d.split("#")[0]) === norm(k)) || k; o[full] = v; } try { t.setProperties(o); } catch (er) { warnings.push("edit compProps: " + er.message); } }
+          if (e.compProps) { const norm = x => String(x).replace(/[^a-z0-9 ]/gi, "").trim().toLowerCase(); const defs = t.componentProperties, o = {}; for (const [k, v] of Object.entries(e.compProps)) { const full = Object.keys(defs).find(d => norm(d.split("#")[0]) === norm(k)) || k; o[full] = typeof v === "string" && v.startsWith("@key:") ? (await figma.importComponentByKeyAsync(v.slice(5))).id : v; } try { t.setProperties(o); } catch (er) { warnings.push("edit compProps: " + er.message); } }
           if (e.moveInto) { const par = await figma.getNodeByIdAsync(e.moveInto.parent); if (par) par.insertChild(e.moveInto.index == null ? par.children.length : e.moveInto.index, t); } }
         out.swapped.push({ id: n.id, edited: w.edit.length }); continue; }
       if (w.insert) { // insert: remove children by name, then add an instance (by raw library key) at index 0; props/text/noFill/fillX
